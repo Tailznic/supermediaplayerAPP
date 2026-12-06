@@ -19,10 +19,13 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -35,6 +38,7 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import coil.load
 import coil.transform.CircleCropTransformation
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import kotlinx.coroutines.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -418,6 +422,31 @@ class MainActivity : AppCompatActivity() {
         }
         rv.layoutManager = snappyLm
 
+        var downX = 0f
+        var downY = 0f
+        rv.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
+            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = e.x
+                        downY = e.y
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val dx = abs(e.x - downX)
+                        val dy = abs(e.y - downY)
+                        if (dx < dp(12) && dy < dp(12) && rv.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
+                            val inTopOrBottomUi = e.y < dp(72) || e.y > rv.height - dp(56)
+                            if (!inTopOrBottomUi) {
+                                toggleActivePause()
+                                return true
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+        })
+
         vp.setPageTransformer { page, _ ->
             page.translationY = 0f
             page.alpha = 1f
@@ -455,29 +484,6 @@ class MainActivity : AppCompatActivity() {
             root.addView(imageView, FrameLayout.LayoutParams(-1, -1))
             root.addView(spinner, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
             root.addView(pauseBadge, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
-
-            var downX = 0f
-            var downY = 0f
-            root.setOnTouchListener { _, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downX = ev.x
-                        downY = ev.y
-                        false
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        val dx = abs(ev.x - downX)
-                        val dy = abs(ev.y - downY)
-                        if (dx < dp(12) && dy < dp(12)) {
-                            togglePlayPauseOnHolder(this)
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    else -> false
-                }
-            }
         }
     }
 
@@ -552,10 +558,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun attachPlayerToHolder(holder: FeedViewHolder, item: FeedItem, position: Int) {
+        val positionChanged = activePosition != position
         activePosition = position
-        manualPaused = false
+        if (positionChanged) {
+            manualPaused = false
+        }
         pausedByBackground = false
-        holder.pauseBadge.visibility = View.GONE
+        holder.pauseBadge.visibility = if (manualPaused) View.VISIBLE else View.GONE
 
         if (!isVideoUrl(item.url)) {
             activePlayer?.release()
@@ -564,35 +573,49 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        activePlayer?.release()
-        val player = ExoPlayer.Builder(this).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
-            volume = if (startWithSound) 1f else 0f
-            setPlaybackSpeed(playbackSpeed)
-            setMediaItem(MediaItem.fromUri(item.url))
-            addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(state: Int) {
-                    holder.spinner.visibility = if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
-                }
-            })
-            prepare()
-            playWhenReady = true
+        if (holder.boundPlayer == null) {
+            activePlayer?.release()
+            val player = ExoPlayer.Builder(this).build().apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+                volume = if (startWithSound) 1f else 0f
+                setPlaybackSpeed(playbackSpeed)
+                setMediaItem(MediaItem.fromUri(item.url))
+                addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(state: Int) {
+                        holder.spinner.visibility = if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                    }
+                })
+                prepare()
+                playWhenReady = !manualPaused
+            }
+            holder.boundPlayer = player
+            holder.playerView.player = player
+            activePlayer = player
+        } else {
+            activePlayer = holder.boundPlayer
+            holder.playerView.player = holder.boundPlayer
+            if (manualPaused) {
+                holder.boundPlayer?.pause()
+            } else {
+                holder.boundPlayer?.setPlaybackSpeed(playbackSpeed)
+                holder.boundPlayer?.play()
+            }
         }
-        holder.boundPlayer = player
-        holder.playerView.player = player
-        activePlayer = player
     }
 
-    private fun togglePlayPauseOnHolder(holder: FeedViewHolder) {
-        val p = holder.boundPlayer ?: return
+    private fun toggleActivePause() {
+        val rv = viewPager.getChildAt(0) as? RecyclerView
+        val holder = rv?.findViewHolderForAdapterPosition(viewPager.currentItem) as? FeedViewHolder
+        val player = holder?.boundPlayer ?: activePlayer ?: return
+
         manualPaused = !manualPaused
         if (manualPaused) {
-            p.pause()
-            holder.pauseBadge.visibility = View.VISIBLE
+            player.pause()
+            holder?.pauseBadge?.visibility = View.VISIBLE
         } else {
-            p.setPlaybackSpeed(playbackSpeed)
-            p.play()
-            holder.pauseBadge.visibility = View.GONE
+            player.setPlaybackSpeed(playbackSpeed)
+            player.play()
+            holder?.pauseBadge?.visibility = View.GONE
         }
     }
 
@@ -885,7 +908,7 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#141418"))
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(16), dp(14), dp(16), dp(12))
         }
 
         val title = TextView(this).apply {
@@ -894,12 +917,12 @@ class MainActivity : AppCompatActivity() {
             textSize = 16f
             setTypeface(null, Typeface.BOLD)
         }
-        root.addView(title, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        root.addView(title, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
         val scroll = ScrollView(this)
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(listBox)
-        root.addView(scroll, LinearLayout.LayoutParams(-1, dp(290)).apply { bottomMargin = dp(10) })
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(8) })
 
         var replyParentId: String? = null
         var replyToNick = ""
@@ -927,7 +950,7 @@ class MainActivity : AppCompatActivity() {
         }
         replyBar.addView(replyBarTxt, LinearLayout.LayoutParams(0, -2, 1f))
         replyBar.addView(cancelReplyBtn)
-        root.addView(replyBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        root.addView(replyBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
 
         fun rebuildCommentsList() {
             title.text = "Комментарии (${item.comments.size})"
@@ -1137,7 +1160,28 @@ class MainActivity : AppCompatActivity() {
         inputRow.addView(sendBtn, LinearLayout.LayoutParams(-2, -2))
         root.addView(inputRow, LinearLayout.LayoutParams(-1, -2))
 
-        dialog.setContentView(root)
+        val sheetHeight = (resources.displayMetrics.heightPixels * 0.56f).toInt()
+        dialog.setContentView(root, ViewGroup.LayoutParams(-1, sheetHeight))
+        dialog.window?.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+        )
+        dialog.setOnShowListener {
+            val bottomSheet = dialog.findViewById<FrameLayout>(com.google.android.material.R.id.design_bottom_sheet)
+            bottomSheet?.let { sheet ->
+                sheet.layoutParams.height = sheetHeight
+                BottomSheetBehavior.from(sheet).apply {
+                    state = BottomSheetBehavior.STATE_EXPANDED
+                    skipCollapsed = true
+                }
+                ViewCompat.setOnApplyWindowInsetsListener(sheet) { v, insets ->
+                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                    v.setPadding(0, 0, 0, max(imeBottom, navBottom))
+                    insets
+                }
+                ViewCompat.requestApplyInsets(sheet)
+            }
+        }
         dialog.show()
     }
 
