@@ -19,7 +19,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.AccelerateInterpolator
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -30,6 +29,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.LinearSmoothScroller
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
@@ -397,21 +397,19 @@ class MainActivity : AppCompatActivity() {
         uiHandler.postDelayed(pollRunnable, 20_000L)
     }
 
-    // --- РЕЗКАЯ ПРИВЯЗКА К ПАЛЬЦУ БЕЗ ПЛАВНОГО ТЯНУЧЕГО ДОТЯГИВАНИЯ ---
-    @SuppressLint("ClickableViewAccessibility")
     private fun configureSnappyViewPager(vp: ViewPager2) {
         val rv = vp.getChildAt(0) as? RecyclerView ?: return
         rv.overScrollMode = View.OVER_SCROLL_NEVER
 
-        val snappyLm = object : androidx.recyclerview.widget.LinearLayoutManager(this, VERTICAL, false) {
+        val snappyLm = object : LinearLayoutManager(this, VERTICAL, false) {
             override fun smoothScrollToPosition(
                 recyclerView: RecyclerView,
                 state: RecyclerView.State?,
                 position: Int
             ) {
                 val scroller = object : LinearSmoothScroller(recyclerView.context) {
-                    override fun calculateTimeForDeceleration(dx: Int): Int = 35
-                    override fun calculateTimeForScrolling(dx: Int): Int = 45
+                    override fun calculateTimeForDeceleration(dx: Int): Int = 25
+                    override fun calculateTimeForScrolling(dx: Int): Int = 35
                     override fun getVerticalSnapPreference(): Int = SNAP_TO_START
                 }
                 scroller.targetPosition = position
@@ -420,74 +418,11 @@ class MainActivity : AppCompatActivity() {
         }
         rv.layoutManager = snappyLm
 
-        var touchDownY = 0f
-        var lastY = 0f
-        var dragging = false
-
-        vp.setOnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    touchDownY = ev.rawY
-                    lastY = ev.rawY
-                    dragging = false
-                    false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val totalDy = ev.rawY - touchDownY
-                    if (!dragging && abs(totalDy) > dp(10)) {
-                        dragging = true
-                        if (!vp.isFakeDragging) vp.beginFakeDrag()
-                    }
-                    if (dragging && vp.isFakeDragging) {
-                        val stepDelta = ev.rawY - lastY
-                        vp.fakeDragBy(stepDelta)
-                        lastY = ev.rawY
-                        true
-                    } else {
-                        lastY = ev.rawY
-                        false
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (dragging && vp.isFakeDragging) {
-                        val totalDy = ev.rawY - touchDownY
-                        vp.endFakeDrag()
-                        val threshold = dp(55).toFloat()
-                        val cur = vp.currentItem
-                        if (totalDy < -threshold && cur + 1 < feedList.size) {
-                            vp.post {
-                                rv.animate().cancel()
-                                vp.setCurrentItem(cur + 1, false)
-                            }
-                        } else if (totalDy > threshold && cur - 1 >= 0) {
-                            vp.post {
-                                rv.animate().cancel()
-                                vp.setCurrentItem(cur - 1, false)
-                            }
-                        } else {
-                            vp.post {
-                                rv.animate().cancel()
-                                vp.setCurrentItem(cur, false)
-                            }
-                        }
-                        dragging = false
-                        true
-                    } else {
-                        dragging = false
-                        false
-                    }
-                }
-                else -> false
-            }
-        }
-
-        vp.setPageTransformer { page, position ->
+        vp.setPageTransformer { page, _ ->
             page.translationY = 0f
             page.alpha = 1f
             page.scaleX = 1f
             page.scaleY = 1f
-            page.pivotY = if (position < 0) 0f else page.height.toFloat()
-            page.interpolator = AccelerateInterpolator(2.5f)
         }
     }
 
@@ -528,15 +463,17 @@ class MainActivity : AppCompatActivity() {
                     MotionEvent.ACTION_DOWN -> {
                         downX = ev.x
                         downY = ev.y
-                        true
+                        false
                     }
                     MotionEvent.ACTION_UP -> {
                         val dx = abs(ev.x - downX)
                         val dy = abs(ev.y - downY)
                         if (dx < dp(12) && dy < dp(12)) {
                             togglePlayPauseOnHolder(this)
+                            true
+                        } else {
+                            false
                         }
-                        true
                     }
                     else -> false
                 }
