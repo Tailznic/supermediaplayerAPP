@@ -120,6 +120,7 @@ class MainActivity : AppCompatActivity() {
     private var activePlayer: ExoPlayer? = null
     private var activePosition = -1
     private var manualPaused = false
+    private var mutedByLeave = false
 
     private lateinit var viewPager: ViewPager2
     private lateinit var adapter: FeedAdapter
@@ -196,8 +197,86 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        killAllAudioNow()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            killAllAudioNow()
+        } else {
+            restoreAudioIfNeeded()
+        }
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (!isTopResumedActivity) {
+            killAllAudioNow()
+        } else {
+            restoreAudioIfNeeded()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        killAllAudioNow()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        killAllAudioNow()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        restoreAudioIfNeeded()
+    }
+
+    private fun killAllAudioNow() {
+        var wasPlaying = false
+        val rv = if (::viewPager.isInitialized) viewPager.getChildAt(0) as? RecyclerView else null
+        if (rv != null) {
+            for (i in 0 until rv.childCount) {
+                val vh = rv.getChildViewHolder(rv.getChildAt(i)) as? FeedViewHolder ?: continue
+                vh.boundPlayer?.let { p ->
+                    if (p.isPlaying || p.playWhenReady) wasPlaying = true
+                    p.volume = 0f
+                    p.playWhenReady = false
+                    p.pause()
+                }
+            }
+        }
+        activePlayer?.let { p ->
+            if (p.isPlaying || p.playWhenReady) wasPlaying = true
+            p.volume = 0f
+            p.playWhenReady = false
+            p.pause()
+        }
+        if (wasPlaying && !manualPaused) {
+            mutedByLeave = true
+        }
+    }
+
+    private fun restoreAudioIfNeeded() {
+        if (!::viewPager.isInitialized || manualPaused) return
+        val item = getCurrentItem() ?: return
+        if (!isVideoUrl(item.url)) return
+        val p = activePlayer ?: return
+        p.volume = if (startWithSound) 1f else 0f
+        p.setPlaybackSpeed(playbackSpeed)
+        if (mutedByLeave) {
+            mutedByLeave = false
+            p.playWhenReady = true
+            p.play()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        killAllAudioNow()
         uiHandler.removeCallbacksAndMessages(null)
         activePlayer?.release()
         scope.cancel()
@@ -485,7 +564,10 @@ class MainActivity : AppCompatActivity() {
         for (i in 0 until rv.childCount) {
             val vh = rv.getChildViewHolder(rv.getChildAt(i)) as? FeedViewHolder ?: continue
             if (vh.bindingAdapterPosition != position) {
-                vh.boundPlayer?.pause()
+                vh.boundPlayer?.let { p ->
+                    p.volume = 0f
+                    p.pause()
+                }
                 vh.pauseBadge.visibility = View.GONE
             }
         }
@@ -506,6 +588,7 @@ class MainActivity : AppCompatActivity() {
     private fun attachPlayerToHolder(holder: FeedViewHolder, item: FeedItem, position: Int) {
         activePosition = position
         manualPaused = false
+        mutedByLeave = false
         holder.pauseBadge.visibility = View.GONE
 
         if (!isVideoUrl(item.url)) {
@@ -538,9 +621,11 @@ class MainActivity : AppCompatActivity() {
         val p = holder.boundPlayer ?: return
         manualPaused = !manualPaused
         if (manualPaused) {
+            p.volume = 0f
             p.pause()
             holder.pauseBadge.visibility = View.VISIBLE
         } else {
+            p.volume = if (startWithSound) 1f else 0f
             p.setPlaybackSpeed(playbackSpeed)
             p.play()
             holder.pauseBadge.visibility = View.GONE
