@@ -32,8 +32,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.LinearSmoothScroller
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import coil.load
@@ -122,7 +120,6 @@ class MainActivity : AppCompatActivity() {
     private var activePlayer: ExoPlayer? = null
     private var activePosition = -1
     private var manualPaused = false
-    private var pausedByBackground = false
 
     private lateinit var viewPager: ViewPager2
     private lateinit var adapter: FeedAdapter
@@ -199,45 +196,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-        pauseAllPlaybackForBackground()
-    }
-
-    override fun onStop() {
-        super.onStop()
-        pauseAllPlaybackForBackground()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (pausedByBackground && !manualPaused && ::viewPager.isInitialized) {
-            pausedByBackground = false
-            val p = activePlayer
-            if (p != null && isVideoUrl(getCurrentItem()?.url ?: "")) {
-                p.setPlaybackSpeed(playbackSpeed)
-                p.play()
-            }
-        }
-    }
-
-    private fun pauseAllPlaybackForBackground() {
-        val rv = if (::viewPager.isInitialized) viewPager.getChildAt(0) as? RecyclerView else null
-        var anyPlaying = false
-        if (rv != null) {
-            for (i in 0 until rv.childCount) {
-                val vh = rv.getChildViewHolder(rv.getChildAt(i)) as? FeedViewHolder ?: continue
-                if (vh.boundPlayer?.isPlaying == true) anyPlaying = true
-                vh.boundPlayer?.pause()
-            }
-        }
-        if (activePlayer?.isPlaying == true) anyPlaying = true
-        activePlayer?.pause()
-        if (anyPlaying && !manualPaused) {
-            pausedByBackground = true
-        }
-    }
-
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacksAndMessages(null)
@@ -284,8 +242,6 @@ class MainActivity : AppCompatActivity() {
             orientation = ViewPager2.ORIENTATION_VERTICAL
             offscreenPageLimit = 1
         }
-        configureSnappyViewPager(viewPager)
-
         adapter = FeedAdapter()
         viewPager.adapter = adapter
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -401,60 +357,6 @@ class MainActivity : AppCompatActivity() {
         uiHandler.postDelayed(pollRunnable, 20_000L)
     }
 
-    private fun configureSnappyViewPager(vp: ViewPager2) {
-        val rv = vp.getChildAt(0) as? RecyclerView ?: return
-        rv.overScrollMode = View.OVER_SCROLL_NEVER
-
-        val snappyLm = object : LinearLayoutManager(this, VERTICAL, false) {
-            override fun smoothScrollToPosition(
-                recyclerView: RecyclerView,
-                state: RecyclerView.State?,
-                position: Int
-            ) {
-                val scroller = object : LinearSmoothScroller(recyclerView.context) {
-                    override fun calculateTimeForDeceleration(dx: Int): Int = 25
-                    override fun calculateTimeForScrolling(dx: Int): Int = 35
-                    override fun getVerticalSnapPreference(): Int = SNAP_TO_START
-                }
-                scroller.targetPosition = position
-                startSmoothScroll(scroller)
-            }
-        }
-        rv.layoutManager = snappyLm
-
-        var downX = 0f
-        var downY = 0f
-        rv.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
-            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
-                when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downX = e.x
-                        downY = e.y
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        val dx = abs(e.x - downX)
-                        val dy = abs(e.y - downY)
-                        if (dx < dp(12) && dy < dp(12) && rv.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
-                            val inTopOrBottomUi = e.y < dp(72) || e.y > rv.height - dp(56)
-                            if (!inTopOrBottomUi) {
-                                toggleActivePause()
-                                return true
-                            }
-                        }
-                    }
-                }
-                return false
-            }
-        })
-
-        vp.setPageTransformer { page, _ ->
-            page.translationY = 0f
-            page.alpha = 1f
-            page.scaleX = 1f
-            page.scaleY = 1f
-        }
-    }
-
     inner class FeedViewHolder(val root: FrameLayout) : RecyclerView.ViewHolder(root) {
         val playerView: PlayerView = PlayerView(root.context).apply {
             useController = false
@@ -473,10 +375,18 @@ class MainActivity : AppCompatActivity() {
             background = pillBg("#AA000000", 999, "#33FFFFFF")
             visibility = View.GONE
         }
+        val heartPopBadge: TextView = TextView(root.context).apply {
+            text = "❤️"
+            textSize = 56f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
         val spinner: ProgressBar = ProgressBar(root.context).apply {
             visibility = View.GONE
         }
         var boundPlayer: ExoPlayer? = null
+        private var pendingSingleTap: Runnable? = null
+        private var lastTapUpTime = 0L
 
         init {
             root.setBackgroundColor(Color.BLACK)
@@ -484,6 +394,41 @@ class MainActivity : AppCompatActivity() {
             root.addView(imageView, FrameLayout.LayoutParams(-1, -1))
             root.addView(spinner, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
             root.addView(pauseBadge, FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER))
+            root.addView(heartPopBadge, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+
+            var downX = 0f
+            var downY = 0f
+            root.setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x
+                        downY = ev.y
+                        false
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val dx = abs(ev.x - downX)
+                        val dy = abs(ev.y - downY)
+                        if (dx < dp(14) && dy < dp(14)) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastTapUpTime < 260L) {
+                                lastTapUpTime = 0L
+                                pendingSingleTap?.let { uiHandler.removeCallbacks(it) }
+                                pendingSingleTap = null
+                                triggerDoubleTapLike(this)
+                            } else {
+                                lastTapUpTime = now
+                                val tapAction = Runnable {
+                                    togglePlayPauseOnHolder(this)
+                                }
+                                pendingSingleTap = tapAction
+                                uiHandler.postDelayed(tapAction, 260L)
+                            }
+                        }
+                        false
+                    }
+                    else -> false
+                }
+            }
         }
     }
 
@@ -499,6 +444,7 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: FeedViewHolder, position: Int) {
             val item = feedList[position]
             holder.pauseBadge.visibility = View.GONE
+            holder.heartPopBadge.visibility = View.GONE
             holder.spinner.visibility = View.GONE
             holder.boundPlayer?.release()
             holder.boundPlayer = null
@@ -558,13 +504,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun attachPlayerToHolder(holder: FeedViewHolder, item: FeedItem, position: Int) {
-        val positionChanged = activePosition != position
         activePosition = position
-        if (positionChanged) {
-            manualPaused = false
-        }
-        pausedByBackground = false
-        holder.pauseBadge.visibility = if (manualPaused) View.VISIBLE else View.GONE
+        manualPaused = false
+        holder.pauseBadge.visibility = View.GONE
 
         if (!isVideoUrl(item.url)) {
             activePlayer?.release()
@@ -573,49 +515,68 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (holder.boundPlayer == null) {
-            activePlayer?.release()
-            val player = ExoPlayer.Builder(this).build().apply {
-                repeatMode = Player.REPEAT_MODE_ONE
-                volume = if (startWithSound) 1f else 0f
-                setPlaybackSpeed(playbackSpeed)
-                setMediaItem(MediaItem.fromUri(item.url))
-                addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(state: Int) {
-                        holder.spinner.visibility = if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
-                    }
-                })
-                prepare()
-                playWhenReady = !manualPaused
-            }
-            holder.boundPlayer = player
-            holder.playerView.player = player
-            activePlayer = player
+        activePlayer?.release()
+        val player = ExoPlayer.Builder(this).build().apply {
+            repeatMode = Player.REPEAT_MODE_ONE
+            volume = if (startWithSound) 1f else 0f
+            setPlaybackSpeed(playbackSpeed)
+            setMediaItem(MediaItem.fromUri(item.url))
+            addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(state: Int) {
+                    holder.spinner.visibility = if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                }
+            })
+            prepare()
+            playWhenReady = true
+        }
+        holder.boundPlayer = player
+        holder.playerView.player = player
+        activePlayer = player
+    }
+
+    private fun togglePlayPauseOnHolder(holder: FeedViewHolder) {
+        val p = holder.boundPlayer ?: return
+        manualPaused = !manualPaused
+        if (manualPaused) {
+            p.pause()
+            holder.pauseBadge.visibility = View.VISIBLE
         } else {
-            activePlayer = holder.boundPlayer
-            holder.playerView.player = holder.boundPlayer
-            if (manualPaused) {
-                holder.boundPlayer?.pause()
-            } else {
-                holder.boundPlayer?.setPlaybackSpeed(playbackSpeed)
-                holder.boundPlayer?.play()
-            }
+            p.setPlaybackSpeed(playbackSpeed)
+            p.play()
+            holder.pauseBadge.visibility = View.GONE
         }
     }
 
-    private fun toggleActivePause() {
-        val rv = viewPager.getChildAt(0) as? RecyclerView
-        val holder = rv?.findViewHolderForAdapterPosition(viewPager.currentItem) as? FeedViewHolder
-        val player = holder?.boundPlayer ?: activePlayer ?: return
+    private fun triggerDoubleTapLike(holder: FeedViewHolder) {
+        holder.heartPopBadge.apply {
+            visibility = View.VISIBLE
+            alpha = 1f
+            scaleX = 0.6f
+            scaleY = 0.6f
+            animate()
+                .scaleX(1.2f)
+                .scaleY(1.2f)
+                .alpha(0f)
+                .setDuration(450L)
+                .withEndAction { visibility = View.GONE }
+                .start()
+        }
 
-        manualPaused = !manualPaused
-        if (manualPaused) {
-            player.pause()
-            holder?.pauseBadge?.visibility = View.VISIBLE
-        } else {
-            player.setPlaybackSpeed(playbackSpeed)
-            player.play()
-            holder?.pauseBadge?.visibility = View.GONE
+        val item = getCurrentItem() ?: return
+        val uid = currentUserId ?: run {
+            toast("Войди в аккаунт, чтобы ставить лайки")
+            return
+        }
+        if (!item.likedByMe) {
+            item.likedByMe = true
+            item.likes += 1
+            refreshTopAndRailUi()
+            scope.launch {
+                try {
+                    val body = JSONObject().put("target_id", item.targetId).put("user_id", uid).toString()
+                    httpPost("$SUPABASE_URL/rest/v1/post_likes", body)
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -1160,7 +1121,7 @@ class MainActivity : AppCompatActivity() {
         inputRow.addView(sendBtn, LinearLayout.LayoutParams(-2, -2))
         root.addView(inputRow, LinearLayout.LayoutParams(-1, -2))
 
-        val sheetHeight = (resources.displayMetrics.heightPixels * 0.56f).toInt()
+        val sheetHeight = (resources.displayMetrics.heightPixels * 0.52f).toInt()
         dialog.setContentView(root, ViewGroup.LayoutParams(-1, sheetHeight))
         dialog.window?.setSoftInputMode(
             WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
