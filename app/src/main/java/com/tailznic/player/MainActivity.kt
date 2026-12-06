@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.AccelerateInterpolator
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -29,6 +30,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearSmoothScroller
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import coil.load
@@ -116,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     private var activePlayer: ExoPlayer? = null
     private var activePosition = -1
     private var manualPaused = false
+    private var pausedByBackground = false
 
     private lateinit var viewPager: ViewPager2
     private lateinit var adapter: FeedAdapter
@@ -192,6 +195,45 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        pauseAllPlaybackForBackground()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        pauseAllPlaybackForBackground()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (pausedByBackground && !manualPaused && ::viewPager.isInitialized) {
+            pausedByBackground = false
+            val p = activePlayer
+            if (p != null && isVideoUrl(getCurrentItem()?.url ?: "")) {
+                p.setPlaybackSpeed(playbackSpeed)
+                p.play()
+            }
+        }
+    }
+
+    private fun pauseAllPlaybackForBackground() {
+        val rv = if (::viewPager.isInitialized) viewPager.getChildAt(0) as? RecyclerView else null
+        var anyPlaying = false
+        if (rv != null) {
+            for (i in 0 until rv.childCount) {
+                val vh = rv.getChildViewHolder(rv.getChildAt(i)) as? FeedViewHolder ?: continue
+                if (vh.boundPlayer?.isPlaying == true) anyPlaying = true
+                vh.boundPlayer?.pause()
+            }
+        }
+        if (activePlayer?.isPlaying == true) anyPlaying = true
+        activePlayer?.pause()
+        if (anyPlaying && !manualPaused) {
+            pausedByBackground = true
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacksAndMessages(null)
@@ -238,6 +280,8 @@ class MainActivity : AppCompatActivity() {
             orientation = ViewPager2.ORIENTATION_VERTICAL
             offscreenPageLimit = 1
         }
+        configureSnappyViewPager(viewPager)
+
         adapter = FeedAdapter()
         viewPager.adapter = adapter
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -248,7 +292,6 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(viewPager, FrameLayout.LayoutParams(-1, -1))
 
-        // Верхняя панель
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -296,7 +339,6 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
-        // Баннер новых видео
         newBannerBtn = TextView(this).apply {
             text = "↑ Вышло новое видео · Обновить ленту"
             setTextColor(Color.WHITE)
@@ -311,7 +353,6 @@ class MainActivity : AppCompatActivity() {
             topMargin = dp(68)
         })
 
-        // Правая колонка действий
         val rail = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -333,7 +374,6 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(rail, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END))
 
-        // Полоса перемотки снизу
         progressBar = SeekBar(this).apply {
             max = 1000
             setPadding(0, 0, 0, 0)
@@ -357,7 +397,100 @@ class MainActivity : AppCompatActivity() {
         uiHandler.postDelayed(pollRunnable, 20_000L)
     }
 
-    // --- АДАПТЕР ЛЕНТЫ И НАТИВНЫЙ EXOPLAYER ---
+    // --- РЕЗКАЯ ПРИВЯЗКА К ПАЛЬЦУ БЕЗ ПЛАВНОГО ТЯНУЧЕГО ДОТЯГИВАНИЯ ---
+    @SuppressLint("ClickableViewAccessibility")
+    private fun configureSnappyViewPager(vp: ViewPager2) {
+        val rv = vp.getChildAt(0) as? RecyclerView ?: return
+        rv.overScrollMode = View.OVER_SCROLL_NEVER
+
+        val snappyLm = object : androidx.recyclerview.widget.LinearLayoutManager(this, VERTICAL, false) {
+            override fun smoothScrollToPosition(
+                recyclerView: RecyclerView,
+                state: RecyclerView.State?,
+                position: Int
+            ) {
+                val scroller = object : LinearSmoothScroller(recyclerView.context) {
+                    override fun calculateTimeForDeceleration(dx: Int): Int = 35
+                    override fun calculateTimeForScrolling(dx: Int): Int = 45
+                    override fun getVerticalSnapPreference(): Int = SNAP_TO_START
+                }
+                scroller.targetPosition = position
+                startSmoothScroll(scroller)
+            }
+        }
+        rv.layoutManager = snappyLm
+
+        var touchDownY = 0f
+        var lastY = 0f
+        var dragging = false
+
+        vp.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    touchDownY = ev.rawY
+                    lastY = ev.rawY
+                    dragging = false
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val totalDy = ev.rawY - touchDownY
+                    if (!dragging && abs(totalDy) > dp(10)) {
+                        dragging = true
+                        if (!vp.isFakeDragging) vp.beginFakeDrag()
+                    }
+                    if (dragging && vp.isFakeDragging) {
+                        val stepDelta = ev.rawY - lastY
+                        vp.fakeDragBy(stepDelta)
+                        lastY = ev.rawY
+                        true
+                    } else {
+                        lastY = ev.rawY
+                        false
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging && vp.isFakeDragging) {
+                        val totalDy = ev.rawY - touchDownY
+                        vp.endFakeDrag()
+                        val threshold = dp(55).toFloat()
+                        val cur = vp.currentItem
+                        if (totalDy < -threshold && cur + 1 < feedList.size) {
+                            vp.post {
+                                rv.animate().cancel()
+                                vp.setCurrentItem(cur + 1, false)
+                            }
+                        } else if (totalDy > threshold && cur - 1 >= 0) {
+                            vp.post {
+                                rv.animate().cancel()
+                                vp.setCurrentItem(cur - 1, false)
+                            }
+                        } else {
+                            vp.post {
+                                rv.animate().cancel()
+                                vp.setCurrentItem(cur, false)
+                            }
+                        }
+                        dragging = false
+                        true
+                    } else {
+                        dragging = false
+                        false
+                    }
+                }
+                else -> false
+            }
+        }
+
+        vp.setPageTransformer { page, position ->
+            page.translationY = 0f
+            page.alpha = 1f
+            page.scaleX = 1f
+            page.scaleY = 1f
+            page.pivotY = if (position < 0) 0f else page.height.toFloat()
+            page.interpolator = AccelerateInterpolator(2.5f)
+        }
+    }
+
     inner class FeedViewHolder(val root: FrameLayout) : RecyclerView.ViewHolder(root) {
         val playerView: PlayerView = PlayerView(root.context).apply {
             useController = false
@@ -473,7 +606,6 @@ class MainActivity : AppCompatActivity() {
             attachPlayerToHolder(currentHolder, item, position)
         }
 
-        // Бесконечная лента рекомендаций
         if (position >= feedList.size - 2 && allItems.isNotEmpty()) {
             val more = rankRecommendations(allItems, item.id)
             val start = feedList.size
@@ -485,6 +617,7 @@ class MainActivity : AppCompatActivity() {
     private fun attachPlayerToHolder(holder: FeedViewHolder, item: FeedItem, position: Int) {
         activePosition = position
         manualPaused = false
+        pausedByBackground = false
         holder.pauseBadge.visibility = View.GONE
 
         if (!isVideoUrl(item.url)) {
@@ -526,13 +659,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- ЗАГРУЗКА ДАННЫХ И РЕКОМЕНДАЦИИ ---
     private fun loadInitialFeed() {
         scope.launch {
             loadProfiles()
             val loaded = mutableListOf<FeedItem>()
 
-            // 1. Посты из Supabase
             try {
                 val resp = httpGet(
                     "$SUPABASE_URL/rest/v1/posts?select=*&order=created_at.desc&limit=100",
@@ -544,7 +675,6 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) {}
 
-            // 2. Legacy медиа из GitHub
             try {
                 val resp = httpGet(
                     "https://api.github.com/repos/$GH_USER/$GH_REPO/contents/$GH_FOLDER",
@@ -672,7 +802,7 @@ class MainActivity : AppCompatActivity() {
         val insertPos = (viewPager.currentItem + 1).coerceAtMost(feedList.size)
         feedList.addAll(insertPos, added)
         adapter.notifyItemRangeInserted(insertPos, added.size)
-        viewPager.setCurrentItem(insertPos, true)
+        viewPager.setCurrentItem(insertPos, false)
         toast("Добавлено новых видео: ${added.size}")
     }
 
@@ -752,7 +882,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
     }
 
-    // --- ЛАЙКИ, КОММЕНТАРИИ, ПРОФИЛИ, ЗАГРУЗКА ---
     private fun getCurrentItem(): FeedItem? = feedList.getOrNull(viewPager.currentItem)
 
     private fun getAuthorDisplay(item: FeedItem): String {
@@ -1423,7 +1552,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(passInput, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         root.addView(btnRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
 
-        // Настройка профиля (если выполнен вход)
         val uid = currentUserId
         if (uid != null) {
             val nickInput = EditText(this).apply {
@@ -1567,7 +1695,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- SUPABASE REST & AUTH ---
     private suspend fun signInWithEmail(email: String, password: String, isSignUp: Boolean) {
         val endpoint = if (isSignUp) {
             "$SUPABASE_URL/auth/v1/signup"
@@ -1618,6 +1745,11 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().remove("token").remove("uid").remove("email").apply()
     }
 
+    private fun readUtf8Body(res: okhttp3.Response): String {
+        val bytes = res.body?.bytes() ?: return ""
+        return String(bytes, Charsets.UTF_8)
+    }
+
     private suspend fun httpGet(url: String, auth: Boolean = true, isGithub: Boolean = false): String =
         withContext(Dispatchers.IO) {
             val req = Request.Builder().url(url).apply {
@@ -1628,7 +1760,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }.build()
             http.newCall(req).execute().use { res ->
-                val txt = res.body?.string() ?: ""
+                val txt = readUtf8Body(res)
                 if (!res.isSuccessful) throw IllegalStateException(extractError(txt, res.code))
                 txt
             }
@@ -1648,7 +1780,7 @@ class MainActivity : AppCompatActivity() {
             .apply { if (preferReturn) addHeader("Prefer", "return=representation") }
             .build()
         http.newCall(req).execute().use { res ->
-            val txt = res.body?.string() ?: ""
+            val txt = readUtf8Body(res)
             if (!res.isSuccessful) throw IllegalStateException(extractError(txt, res.code))
             txt
         }
@@ -1663,7 +1795,7 @@ class MainActivity : AppCompatActivity() {
             .addHeader("Prefer", "resolution=merge-duplicates,return=representation")
             .build()
         http.newCall(req).execute().use { res ->
-            val txt = res.body?.string() ?: ""
+            val txt = readUtf8Body(res)
             if (!res.isSuccessful) throw IllegalStateException(extractError(txt, res.code))
         }
     }
@@ -1676,7 +1808,7 @@ class MainActivity : AppCompatActivity() {
             .addHeader("Authorization", "Bearer ${accessToken ?: SUPABASE_KEY}")
             .build()
         http.newCall(req).execute().use { res ->
-            val txt = res.body?.string() ?: ""
+            val txt = readUtf8Body(res)
             if (!res.isSuccessful) throw IllegalStateException(extractError(txt, res.code))
         }
     }
@@ -1691,7 +1823,7 @@ class MainActivity : AppCompatActivity() {
                 .addHeader("x-upsert", "false")
                 .build()
             http.newCall(req).execute().use { res ->
-                val txt = res.body?.string() ?: ""
+                val txt = readUtf8Body(res)
                 if (!res.isSuccessful) throw IllegalStateException(extractError(txt, res.code))
             }
         }
@@ -1702,7 +1834,6 @@ class MainActivity : AppCompatActivity() {
             j.optString("message").ifEmpty { j.optString("error_description").ifEmpty { j.optString("error") } }
         }.getOrNull()?.takeIf { it.isNotEmpty() } ?: "HTTP $code"
 
-    // --- УТИЛИТЫ ---
     private fun queryFileSize(uri: Uri): Long {
         contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
             if (c.moveToFirst()) return c.getLong(0)
